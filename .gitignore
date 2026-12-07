@@ -1,0 +1,9 @@
+# 编译产物
+/cert-portal
+
+# 真实配置和证书不要进仓库
+*.env
+!*.env.example
+*.p12
+*.pem
+*.key

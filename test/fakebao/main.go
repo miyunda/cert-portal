@@ -1,0 +1,113 @@
+// 测试用的假 OpenBao：只实现 AppRole 登录和 pki_int/issue/ocserv-client，
+// 启动时临时生成根 CA + 中间 CA。role_id=rid、secret_id=sid；CN 以 deny 开头时模拟拒签。
+// 监听地址用 FAKEBAO_LISTEN 指定（默认 127.0.0.1:18200）。
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"log"
+	"math/big"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+func mkCA(cn string, parent *x509.Certificate, parentKey any) (*x509.Certificate, *ecdsa.PrivateKey) {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	t := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: cn},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(5 * 365 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	if parent == nil {
+		parent, parentKey = t, k
+	}
+	der, err := x509.CreateCertificate(rand.Reader, t, parent, &k.PublicKey, parentKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	c, _ := x509.ParseCertificate(der)
+	return c, k
+}
+
+func pemCert(c *x509.Certificate) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw}))
+}
+
+func main() {
+	root, rootKey := mkCA("Test Root CA", nil, nil)
+	inter, interKey := mkCA("Test Intermediate CA", root, rootKey)
+	const token = "s.testtoken"
+
+	http.HandleFunc("/v1/auth/approle/login", func(w http.ResponseWriter, r *http.Request) {
+		var in map[string]string
+		json.NewDecoder(r.Body).Decode(&in)
+		if in["role_id"] != "rid" || in["secret_id"] != "sid" {
+			w.WriteHeader(400)
+			json.NewEncoder(w).Encode(map[string]any{"errors": []string{"invalid role or secret ID"}})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": token}})
+	})
+
+	http.HandleFunc("/v1/pki_int/issue/ocserv-client", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Vault-Token") != token {
+			w.WriteHeader(403)
+			json.NewEncoder(w).Encode(map[string]any{"errors": []string{"permission denied"}})
+			return
+		}
+		var in map[string]string
+		json.NewDecoder(r.Body).Decode(&in)
+		cn := in["common_name"]
+		if strings.HasPrefix(cn, "deny") {
+			w.WriteHeader(400)
+			json.NewEncoder(w).Encode(map[string]any{"errors": []string{fmt.Sprintf("common name %s not allowed by this role", cn)}})
+			return
+		}
+		ttl, err := time.ParseDuration(in["ttl"])
+		if err != nil {
+			ttl = 720 * time.Hour
+		}
+		k, _ := rsa.GenerateKey(rand.Reader, 2048)
+		sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+		t := &x509.Certificate{
+			SerialNumber: sn, Subject: pkix.Name{CommonName: cn},
+			NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(ttl),
+			KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		der, _ := x509.CreateCertificate(rand.Reader, t, inter, &k.PublicKey, interKey)
+		leaf, _ := x509.ParseCertificate(der)
+		var keyPEM string
+		if in["private_key_format"] == "pkcs8" {
+			b, _ := x509.MarshalPKCS8PrivateKey(k)
+			keyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: b}))
+		} else {
+			keyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
+		}
+		hexsn := fmt.Sprintf("%x", sn.Bytes())
+		var parts []string
+		for i := 0; i < len(hexsn); i += 2 {
+			parts = append(parts, hexsn[i:i+2])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"certificate": pemCert(leaf), "private_key": keyPEM, "private_key_type": "rsa",
+			"issuing_ca": pemCert(inter), "ca_chain": []string{pemCert(inter), pemCert(root)},
+			"serial_number": strings.Join(parts, ":"), "expiration": leaf.NotAfter.Unix(),
+		}})
+	})
+	addr := os.Getenv("FAKEBAO_LISTEN")
+	if addr == "" {
+		addr = "127.0.0.1:18200"
+	}
+	log.Fatal(http.ListenAndServe(addr, nil))
+}

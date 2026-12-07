@@ -1,0 +1,28 @@
+[Unit]
+Description=HomeLab VPN cert portal
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/cert-portal
+# systemd 以 root 读取此文件后再降权，所以文件保持 600 root 即可
+EnvironmentFile=/etc/cert-portal.env
+Restart=on-failure
+RestartSec=3
+
+# 不用 root 跑，也不需要任何写权限
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

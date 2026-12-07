@@ -1,0 +1,34 @@
+*.home.miyunda.com {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		resolvers 1.1.1.1 223.5.5.5
+	}
+
+	# 方案 A（推荐）：只放行家里主网段，不用输任何账号密码。
+	# 网段改成你的实际值；访客 Wi-Fi 的网段不要写进来；
+	# 如果内网 DNS 也返回 AAAA 记录，把内网 IPv6 前缀一起加上。
+	@cert {
+		host cert.home.miyunda.com
+		remote_ip 192.168.1.0/24
+	}
+	handle @cert {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	# 方案 B：访客 Wi-Fi 和主网同一网段、没法按 IP 区分时，
+	# 把上面的 handle @cert 换成下面这段（页面要 BasicAuth，/dl/ 放行给 App 直接拉取）：
+	#
+	# handle @cert {
+	# 	@page not path /dl/*
+	# 	basic_auth @page {
+	# 		admin <caddy hash-password 生成的哈希>
+	# 	}
+	# 	reverse_proxy 127.0.0.1:8080
+	# }
+
+	# ……你其他子域名的 handle 块……
+
+	handle {
+		abort
+	}
+}
