@@ -1,9 +1,22 @@
-# 编译产物
+# Build output
 /cert-portal
+/dist/
 
-# 真实配置和证书不要进仓库
+# Real config and key material never belong in the repo
 *.env
 !*.env.example
 *.p12
 *.pem
 *.key
+
+# OS / editor
+.DS_Store
+._*
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Claude Code local settings
+.claude/settings.local.json

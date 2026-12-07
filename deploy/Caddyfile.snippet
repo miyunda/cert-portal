@@ -4,9 +4,9 @@
 		resolvers 1.1.1.1 223.5.5.5
 	}
 
-	# 方案 A（推荐）：只放行家里主网段，不用输任何账号密码。
-	# 网段改成你的实际值；访客 Wi-Fi 的网段不要写进来；
-	# 如果内网 DNS 也返回 AAAA 记录，把内网 IPv6 前缀一起加上。
+	# Option A (recommended): allow only the main home subnet, no credentials to type.
+	# Use your real subnet; do NOT include the guest Wi-Fi subnet.
+	# If internal DNS also returns AAAA records, add the LAN IPv6 prefix too.
 	@cert {
 		host cert.home.miyunda.com
 		remote_ip 192.168.1.0/24
@@ -15,18 +15,18 @@
 		reverse_proxy 127.0.0.1:8080
 	}
 
-	# 方案 B：访客 Wi-Fi 和主网同一网段、没法按 IP 区分时，
-	# 把上面的 handle @cert 换成下面这段（页面要 BasicAuth，/dl/ 放行给 App 直接拉取）：
+	# Option B: if guest Wi-Fi shares the main subnet and IPs can't tell them apart,
+	# replace the handle @cert above with this (BasicAuth on the page, /dl/ left open for the app):
 	#
 	# handle @cert {
 	# 	@page not path /dl/*
 	# 	basic_auth @page {
-	# 		admin <caddy hash-password 生成的哈希>
+	# 		admin <hash from caddy hash-password>
 	# 	}
 	# 	reverse_proxy 127.0.0.1:8080
 	# }
 
-	# ……你其他子域名的 handle 块……
+	# ...handle blocks for your other subdomains...
 
 	handle {
 		abort

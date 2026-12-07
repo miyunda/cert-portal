@@ -5,12 +5,12 @@ After=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/cert-portal
-# systemd 以 root 读取此文件后再降权，所以文件保持 600 root 即可
+# systemd reads this as root before dropping privileges, so root:root 600 is fine
 EnvironmentFile=/etc/cert-portal.env
 Restart=on-failure
 RestartSec=3
 
-# 不用 root 跑，也不需要任何写权限
+# Not root, and no write access anywhere
 DynamicUser=yes
 NoNewPrivileges=yes
 ProtectSystem=strict

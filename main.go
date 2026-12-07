@@ -1,9 +1,11 @@
-// cert-portal: 家用 VPN 客户端证书自助签发（单文件 Go，编译成一个静态二进制）
+// cert-portal: self-service VPN client certificate portal for a home lab.
 //
-// 流程：手机打开页面 → 设备名已预填 → 点「签发」→ 点「导入」（顺手把 6 位密码复制进剪贴板）
-// → Cisco Secure Client 自己去 /dl/<token>.p12 拉取 → 粘贴密码完成导入。
+// Flow: phone opens the page -> device name is prefilled -> tap "issue" -> tap "import"
+// (which also copies the 6-digit password to the clipboard) -> Cisco Secure Client fetches
+// /dl/<token>.p12 by itself -> paste the password to finish the import.
 //
-// 依赖：software.sslmate.com/src/go-pkcs12（纯 Go 生成兼容老设备的 PKCS#12，无需 openssl、无临时文件）
+// Only dependency: software.sslmate.com/src/go-pkcs12 (pure-Go PKCS#12 that older devices
+// accept; no openssl, no temp files).
 package main
 
 import (
@@ -34,19 +36,19 @@ import (
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
 
-// ---------- 配置（全部来自环境变量） ----------
+// ---------- config (environment only) ----------
 
 type config struct {
-	BaoAddr      string        // OpenBao 地址，如 https://bao.home.miyunda.com:8200
+	BaoAddr      string        // e.g. https://bao.home.miyunda.com:8200
 	RoleID       string        // AppRole role_id
 	SecretID     string        // AppRole secret_id
-	IssuePath    string        // PKI 签发路径
-	BaoCACert    string        // 可选：OpenBao 用内部 CA 时，指定其根证书 PEM 路径
-	BaseURL      string        // 门户对外地址，如 https://cert.home.miyunda.com
-	Listen       string        // 监听地址
-	CertTTL      string        // 证书有效期（交给 OpenBao 解析），如 8760h
-	LinkTTL      time.Duration // 导入链接有效期
-	MaxDownloads int           // 每个链接最多允许下载几次（HEAD 不计）
+	IssuePath    string        // PKI issue endpoint
+	BaoCACert    string        // optional PEM bundle when OpenBao's TLS cert is from a private CA
+	BaseURL      string        // public URL of this portal, e.g. https://cert.home.miyunda.com
+	Listen       string        // listen address
+	CertTTL      string        // certificate TTL, parsed by OpenBao, e.g. 8760h
+	LinkTTL      time.Duration // lifetime of an import link
+	MaxDownloads int           // downloads allowed per link (HEAD not counted)
 }
 
 func env(key, def string) string {
@@ -59,7 +61,7 @@ func env(key, def string) string {
 func mustEnv(key string) string {
 	v := env(key, "")
 	if v == "" {
-		log.Fatalf("缺少环境变量 %s", key)
+		log.Fatalf("missing environment variable %s", key)
 	}
 	return v
 }
@@ -77,15 +79,15 @@ func loadConfig() config {
 	}
 	var err error
 	if c.LinkTTL, err = time.ParseDuration(env("LINK_TTL", "3m")); err != nil {
-		log.Fatalf("LINK_TTL 格式错误：%v", err)
+		log.Fatalf("invalid LINK_TTL: %v", err)
 	}
 	if c.MaxDownloads, err = strconv.Atoi(env("MAX_DOWNLOADS", "3")); err != nil || c.MaxDownloads < 1 {
-		log.Fatalf("MAX_DOWNLOADS 必须是正整数")
+		log.Fatalf("MAX_DOWNLOADS must be a positive integer")
 	}
 	return c
 }
 
-// ---------- 一次性链接的内存暂存 ----------
+// ---------- in-memory store for one-time links ----------
 
 type pending struct {
 	cn       string
@@ -94,7 +96,7 @@ type pending struct {
 	password string
 	p12      []byte
 	expires  time.Time
-	left     int // 剩余可下载次数
+	left     int // downloads remaining
 }
 
 type store struct {
@@ -108,7 +110,7 @@ func (s *store) put(tok string, p *pending) {
 	s.items[tok] = p
 }
 
-// get 只查看，不消耗次数（结果页、HEAD 用）
+// get peeks without consuming a download (result page, HEAD).
 func (s *store) get(tok string) (*pending, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -119,7 +121,7 @@ func (s *store) get(tok string) (*pending, int) {
 	return p, p.left
 }
 
-// take 消耗一次下载次数；用完即删
+// take consumes one download and drops the entry when none are left.
 func (s *store) take(tok string) (*pending, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -190,14 +192,14 @@ func (b *bao) call(ctx context.Context, path, token string, body any) (*baoResp,
 	_ = json.Unmarshal(raw, &out)
 	if resp.StatusCode/100 != 2 {
 		if len(out.Errors) > 0 {
-			return nil, fmt.Errorf("OpenBao %s：%s", path, strings.Join(out.Errors, "; "))
+			return nil, fmt.Errorf("OpenBao %s: %s", path, strings.Join(out.Errors, "; "))
 		}
-		return nil, fmt.Errorf("OpenBao %s：HTTP %d", path, resp.StatusCode)
+		return nil, fmt.Errorf("OpenBao %s: HTTP %d", path, resp.StatusCode)
 	}
 	return &out, nil
 }
 
-// issue 登录 AppRole → 签发证书 → 打包成 p12（全程在内存中）
+// issue logs in with AppRole, issues a certificate and packs it into a p12, all in memory.
 func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) {
 	login, err := b.call(ctx, "auth/approle/login", "", map[string]string{
 		"role_id": b.cfg.RoleID, "secret_id": b.cfg.SecretID,
@@ -206,7 +208,7 @@ func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) 
 		return nil, err
 	}
 	if login.Auth.ClientToken == "" {
-		return nil, errors.New("AppRole 登录没有返回 token")
+		return nil, errors.New("AppRole login returned no token")
 	}
 
 	res, err := b.call(ctx, b.cfg.IssuePath, login.Auth.ClientToken, map[string]string{
@@ -220,11 +222,11 @@ func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) 
 
 	leaf, err := parseCert(res.Data.Certificate)
 	if err != nil {
-		return nil, fmt.Errorf("解析证书：%w", err)
+		return nil, fmt.Errorf("parse certificate: %w", err)
 	}
 	key, err := parseKey(res.Data.PrivateKey)
 	if err != nil {
-		return nil, fmt.Errorf("解析私钥：%w", err)
+		return nil, fmt.Errorf("parse private key: %w", err)
 	}
 	chainPEM := res.Data.CAChain
 	if len(chainPEM) == 0 && res.Data.IssuingCA != "" {
@@ -234,17 +236,17 @@ func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) 
 	for _, p := range chainPEM {
 		c, err := parseCert(p)
 		if err != nil {
-			return nil, fmt.Errorf("解析 CA 链：%w", err)
+			return nil, fmt.Errorf("parse CA chain: %w", err)
 		}
 		if !c.Equal(leaf) {
 			chain = append(chain, c)
 		}
 	}
 
-	// Legacy = 3DES + SHA1 MAC，iOS / Android / 老版本 Cisco Secure Client 都认
+	// Legacy = 3DES + SHA-1 MAC, accepted by iOS, Android and older Cisco Secure Client builds.
 	p12, err := pkcs12.Legacy.Encode(key, leaf, chain, password)
 	if err != nil {
-		return nil, fmt.Errorf("打包 p12：%w", err)
+		return nil, fmt.Errorf("encode p12: %w", err)
 	}
 	return &pending{
 		cn:       cn,
@@ -258,7 +260,7 @@ func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) 
 func parseCert(s string) (*x509.Certificate, error) {
 	blk, _ := pem.Decode([]byte(s))
 	if blk == nil {
-		return nil, errors.New("不是 PEM")
+		return nil, errors.New("not PEM")
 	}
 	return x509.ParseCertificate(blk.Bytes)
 }
@@ -266,7 +268,7 @@ func parseCert(s string) (*x509.Certificate, error) {
 func parseKey(s string) (crypto.PrivateKey, error) {
 	blk, _ := pem.Decode([]byte(s))
 	if blk == nil {
-		return nil, errors.New("不是 PEM")
+		return nil, errors.New("not PEM")
 	}
 	switch blk.Type {
 	case "PRIVATE KEY":
@@ -276,23 +278,23 @@ func parseKey(s string) (crypto.PrivateKey, error) {
 	case "EC PRIVATE KEY":
 		return x509.ParseECPrivateKey(blk.Bytes)
 	}
-	return nil, fmt.Errorf("不支持的私钥类型 %q", blk.Type)
+	return nil, fmt.Errorf("unsupported private key type %q", blk.Type)
 }
 
-// ---------- 小工具 ----------
+// ---------- helpers ----------
 
 var cnRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,39}$`)
 
 func randToken() string {
-	b := make([]byte, 32) // 256 位
+	b := make([]byte, 32) // 256 bits
 	if _, err := rand.Read(b); err != nil {
 		panic(err)
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// 6 位数字：链接本身已是 256 位一次性密钥且只在内网 TLS 上传输，
-// p12 密码只是导入格式要求，短数字在手机上最好输。
+// randPIN returns 6 digits. The link itself is a 256-bit one-time secret served only over
+// LAN TLS; the p12 password is mostly a format requirement, and digits are easiest on a phone.
 func randPIN() string {
 	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
 	if err != nil {
@@ -309,7 +311,7 @@ func deviceKind(ua string) string {
 		return "ipad"
 	case strings.Contains(ua, "Android"):
 		return "android"
-	case strings.Contains(ua, "Macintosh"): // iPadOS 默认也报 Macintosh，前端 JS 会再修正
+	case strings.Contains(ua, "Macintosh"): // iPadOS Safari also reports Macintosh; fixed up in JS
 		return "mac"
 	}
 	return "device"
@@ -328,24 +330,33 @@ func noStore(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 }
 
-// ---------- 页面 ----------
+// ---------- page ----------
 
 var page = template.Must(template.New("p").Parse(`<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>VPN 证书</title>
+<meta name="theme-color" content="#faf4ed">
 <style>
-body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:460px;margin:28px auto;padding:0 18px;color:#1d1d1f}
+/* Rosé Pine Dawn */
+:root{--base:#faf4ed;--surface:#fffaf3;--overlay:#f2e9e1;--muted:#9893a5;--subtle:#797593;--text:#575279;
+--love:#b4637a;--gold:#ea9d34;--rose:#d7827e;--pine:#286983;--foam:#56949f;--iris:#907aa9;
+--hl-low:#f4ede8;--hl-med:#dfdad9;--hl-high:#cecacd;color-scheme:light}
+html{background:var(--base)}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:460px;margin:28px auto;padding:0 18px;background:var(--base);color:var(--text)}
 h2{margin:0 0 18px}
-label{font-size:14px;color:#555}
-input{width:100%;box-sizing:border-box;padding:13px;font-size:18px;border:1px solid #ccc;border-radius:10px;margin-top:6px}
-.btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:#0a66ff;color:#fff;border:0;padding:15px;border-radius:12px;font-size:18px;font-weight:600;margin-top:16px;cursor:pointer}
-.sec{background:#e9ecf1;color:#1d1d1f;font-weight:500;font-size:16px}
-.box{background:#f4f6f9;padding:16px;border-radius:12px;margin-top:4px}
-.pin{font:700 40px/1.1 ui-monospace,Menlo,monospace;letter-spacing:6px;margin:6px 0 2px}
-.muted{color:#666;font-size:14px;line-height:1.5}
-.err{background:#fff0f0;color:#b00020;padding:12px;border-radius:10px;margin-top:14px;word-break:break-all}
-details{margin-top:18px} summary{color:#0a66ff;font-size:15px}
+label{font-size:14px;color:var(--subtle)}
+input{width:100%;box-sizing:border-box;padding:13px;font-size:18px;color:var(--text);background:var(--surface);border:1px solid var(--hl-high);border-radius:10px;margin-top:6px}
+input:focus{outline:2px solid var(--iris);outline-offset:1px;border-color:var(--iris)}
+.btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:var(--pine);color:var(--base);border:0;padding:15px;border-radius:12px;font-size:18px;font-weight:600;margin-top:16px;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.btn:active{background:var(--foam)}
+.sec{background:var(--overlay);color:var(--text);font-weight:500;font-size:16px}
+.sec:active{background:var(--hl-med)}
+.box{background:var(--surface);border:1px solid var(--hl-med);padding:16px;border-radius:12px;margin-top:4px}
+.pin{font:700 40px/1.1 ui-monospace,Menlo,monospace;letter-spacing:6px;margin:6px 0 2px;color:var(--iris)}
+.muted{color:var(--subtle);font-size:14px;line-height:1.5}
+.err{background:var(--hl-low);border:1px solid var(--love);color:var(--love);padding:12px;border-radius:10px;margin-top:14px;word-break:break-all}
+details{margin-top:18px} summary{color:var(--pine);font-size:15px}
 </style></head><body>
 {{if .Result}}
   <h2>证书已签发：{{.Result.CN}}</h2>
@@ -380,7 +391,7 @@ details{margin-top:18px} summary{color:#0a66ff;font-size:15px}
   </form>
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
   <script>
-  // iPadOS 的 Safari 默认伪装成 Mac，这里按触屏修正一下预填名
+  // iPadOS Safari pretends to be a Mac; use touch support to fix the prefilled name.
   var i = document.getElementById('cn');
   if (/^mac-/.test(i.value) && navigator.maxTouchPoints > 1) i.value = i.value.replace(/^mac-/, 'ipad-');
   </script>
@@ -392,7 +403,7 @@ type resultView struct {
 	PIN         string
 	NotAfter    string
 	LeftSec     int
-	ImportURI   template.URL // 自定义协议必须显式标记，否则 html/template 会替换成 #ZgotmplZ
+	ImportURI   template.URL // custom schemes must be marked safe or html/template emits #ZgotmplZ
 	DownloadURL string
 	Android     bool
 }
@@ -414,19 +425,26 @@ func render(w http.ResponseWriter, status int, d pageData) {
 
 // ---------- main ----------
 
+// version is set at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
-	log.SetFlags(0) // journald 自带时间戳
+	if len(os.Args) > 1 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		fmt.Println(version)
+		return
+	}
+	log.SetFlags(0) // journald adds timestamps
 	cfg := loadConfig()
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if cfg.BaoCACert != "" {
 		pemBytes, err := os.ReadFile(cfg.BaoCACert)
 		if err != nil {
-			log.Fatalf("读取 BAO_CACERT：%v", err)
+			log.Fatalf("read BAO_CACERT: %v", err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pemBytes) {
-			log.Fatalf("BAO_CACERT 里没有可用证书")
+			log.Fatalf("BAO_CACERT contains no usable certificate")
 		}
 		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
@@ -460,7 +478,7 @@ func main() {
 		tok := randToken()
 		st.put(tok, p)
 		log.Printf("issued cn=%s serial=%s not_after=%s from=%s", cn, p.serial, p.notAfter.Format(time.RFC3339), clientIP(r))
-		// POST → 303 → GET，刷新结果页不会重复签发
+		// POST -> 303 -> GET, so refreshing the result page never re-issues.
 		http.Redirect(w, r, "/r/"+tok, http.StatusSeeOther)
 	})
 
@@ -483,7 +501,7 @@ func main() {
 		}})
 	})
 
-	// GET 规则同时匹配 HEAD；HEAD 只回头部、不消耗次数
+	// The GET pattern also matches HEAD; HEAD returns headers only and consumes nothing.
 	mux.HandleFunc("GET /dl/{file}", func(w http.ResponseWriter, r *http.Request) {
 		tok, ok := strings.CutSuffix(r.PathValue("file"), ".p12")
 		if !ok {
@@ -521,7 +539,7 @@ func main() {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	log.Printf("cert-portal listening on %s, base=%s, issue=%s, link_ttl=%s, max_downloads=%d",
-		cfg.Listen, cfg.BaseURL, cfg.IssuePath, cfg.LinkTTL, cfg.MaxDownloads)
+	log.Printf("cert-portal %s listening on %s, base=%s, issue=%s, link_ttl=%s, max_downloads=%d",
+		version, cfg.Listen, cfg.BaseURL, cfg.IssuePath, cfg.LinkTTL, cfg.MaxDownloads)
 	log.Fatal(srv.ListenAndServe())
 }
