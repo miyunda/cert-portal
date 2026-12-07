@@ -1,104 +1,166 @@
 # cert-portal
 
-家用 VPN 客户端证书自助签发门户：手机在家连 Wi-Fi 时打开网页，一键向 OpenBao 申请客户端证书，
-并通过 `anyconnect://import` 直接导入 Cisco Secure Client，出门后用它拨回家里的 ocserv。
+English | [简体中文](docs/README.zh-CN.md)
 
-Go 单文件，编译成一个约 8 MB 的静态二进制。web01 上不需要 Python、venv、openssl，
-只需要这个二进制 + 一个 systemd unit + 一个环境变量文件。
+[![ci](https://img.shields.io/github/actions/workflow/status/miyunda/cert-portal/ci.yml?branch=main&label=ci)](https://github.com/miyunda/cert-portal/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/miyunda/cert-portal?color=286983)](https://github.com/miyunda/cert-portal/releases/latest)
+[![go](https://img.shields.io/github/go-mod/go-version/miyunda/cert-portal?color=56949f)](go.mod)
+[![platform](https://img.shields.io/badge/platform-linux%20amd64%20%7C%20arm64-907aa9)](https://github.com/miyunda/cert-portal/releases/latest)
 
-手机端流程：打开书签 → 点「签发证书」（设备名已按机型预填，可改）→ 点「导入到 Cisco Secure Client」
-（同时把 6 位导入密码复制进剪贴板）→ App 弹出密码框时粘贴。
+Self-service VPN client certificates for a home lab. While a phone is on the home Wi-Fi it
+opens this page, gets a client certificate from OpenBao in one tap, and hands it straight to
+Cisco Secure Client via `anyconnect://import`. Away from home, that certificate dials back
+into the home ocserv.
 
-![页面截图](docs/screenshot.png)
+One static Go binary (~9 MB, linux/amd64 and linux/arm64). No Python, venv or openssl on the
+server: just the binary, a systemd unit and an env file.
 
-## 目录
+Phone flow: open the bookmark → tap **签发证书** (device name is prefilled from the model,
+editable) → tap **导入到 Cisco Secure Client** (also copies the 6-digit import password to the
+clipboard) → paste the password when the app asks.
 
-```
-main.go                      门户程序（唯一依赖 software.sslmate.com/src/go-pkcs12）
-Makefile                     make / make GOARCH=arm64 / make test
-deploy/cert-portal.service   systemd unit（DynamicUser + 沙箱）
-deploy/cert-portal.env.example  环境变量模板 → /etc/cert-portal.env
-deploy/Caddyfile.snippet     Caddy 反代配置片段
-test/fakebao/                测试用的假 OpenBao
-test/e2e.sh                  本地端到端测试
-```
+![screenshot](docs/screenshot.png)
 
-## 0. 编译与本地测试（任意一台装了 Go 1.22+ 的机器）
+## Install / upgrade
+
+On the web host (Linux with systemd):
 
 ```bash
-make test                    # 首次会 go mod tidy 拉依赖；起假 OpenBao 跑完整流程并用 openssl 校验 p12
-make                         # 产出 ./cert-portal（linux/amd64）；web01 是 ARM 用 make GOARCH=arm64
-scp cert-portal web01:/tmp/
+curl -fsSL https://raw.githubusercontent.com/miyunda/cert-portal/main/install.sh | sudo bash
 ```
 
-第一次 `go mod tidy` 之后，记得把生成的 `go.mod` / `go.sum` 改动一起提交，锁定依赖版本。
+The script picks the right architecture, downloads the latest release, verifies `SHA256SUMS`,
+installs `/usr/local/bin/cert-portal` and the systemd unit, and enables the service on boot.
+On first install it asks for `BAO_ADDR`, `BAO_ROLE_ID`, `BAO_SECRET_ID` and
+`PORTAL_BASE_URL` and writes them to `/etc/cert-portal.env` (root, mode 600). Re-running it
+upgrades the binary and keeps the env file.
 
-## 1. OpenBao：沿用原来的策略和 AppRole，补上来源 IP 绑定
+```bash
+curl -fsSL https://raw.githubusercontent.com/miyunda/cert-portal/main/install.sh | sudo bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/miyunda/cert-portal/main/install.sh | sudo bash -s -- --no-prompt
+curl -fsSL https://raw.githubusercontent.com/miyunda/cert-portal/main/install.sh | sudo bash -s -- --uninstall
+```
+
+`--no-prompt` installs the commented template instead; edit `/etc/cert-portal.env`, then
+`sudo systemctl restart cert-portal`. `--uninstall` keeps the env file.
+
+Check it:
+
+```bash
+curl -sI http://127.0.0.1:8080/      # expect HTTP/1.1 200 OK
+journalctl -u cert-portal -f         # one line per issue and per download
+```
+
+## 1. OpenBao: AppRole bound to the web host
+
+Reuse the existing policy and AppRole, and bind them to the web host's IP:
 
 ```bash
 bao write auth/approle/role/ocserv-cert-issuer \
   token_policies="ocserv-cert-issuer" \
   token_ttl=5m token_max_ttl=15m \
-  secret_id_bound_cidrs="<web01的IP>/32" \
-  token_bound_cidrs="<web01的IP>/32"
+  secret_id_bound_cidrs="<web-host-ip>/32" \
+  token_bound_cidrs="<web-host-ip>/32"
 
-# 确认签发角色的 max_ttl 不小于 CERT_TTL（默认 8760h）
-bao read -field=max_ttl pki_int/roles/ocserv-client
+# The role's max_ttl must be >= CERT_TTL (default 8760h), and no_store must stay false
+bao read pki_int/roles/ocserv-client
 ```
 
-这样即使 secret_id 泄露，也只能从 web01 本机登录。
+A leaked `secret_id` is then only usable from the web host itself.
 
-## 2. web01：安装并启动
+## 2. Caddy
 
-```bash
-sudo install -m 755 /tmp/cert-portal /usr/local/bin/cert-portal
-sudo install -m 600 deploy/cert-portal.env.example /etc/cert-portal.env
-sudo nano /etc/cert-portal.env              # 填 BAO_ADDR / BAO_ROLE_ID / BAO_SECRET_ID
-sudo install -m 644 deploy/cert-portal.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now cert-portal
-
-curl -sI http://127.0.0.1:8080/             # 期望 HTTP/1.1 200 OK
-journalctl -u cert-portal -f                # 签发、下载都会记一行日志
-```
-
-## 3. Caddy
-
-把 `deploy/Caddyfile.snippet` 里的 `@cert` 部分合并进现有的 `*.home.miyunda.com` 站点块，改成你的内网网段，然后：
+Merge the `@cert` block from [`deploy/Caddyfile.snippet`](deploy/Caddyfile.snippet) into the
+existing `*.home.miyunda.com` site, set your LAN subnet, then:
 
 ```bash
 sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
 
-验证：手机连家里 Wi-Fi 打开 https://cert.home.miyunda.com 能直接看到签发页；
-连访客 Wi-Fi 或用流量打开应当连接被断开。
+From the home Wi-Fi, `https://cert.home.miyunda.com` should show the page; from guest Wi-Fi or
+mobile data the connection should be dropped.
 
-## 4. 手机实测
+## 3. Testing on a phone
 
-- 先在 Cisco Secure Client 的设置里确认「External Control / 外部控制」是 Prompt 或 Enable，
-  否则网页唤起 App 时它会忽略导入命令。
-- iOS：签发证书 → 导入到 Cisco Secure Client → Safari 询问是否打开，点打开 → 粘贴密码。
-  iOS 上不要用 Safari 直接下载 .p12：那样会走系统描述文件安装，Cisco Secure Client 用不到。
-- Android：同上；如果浏览器拦截了 `anyconnect://` 链接，用页面上的「备用：下载 .p12」，再在 App 里从文件导入。
-- 第一次实测时看一下 `journalctl -u cert-portal`，`download ... method=... ua=...` 这几行会告诉你
-  Cisco 客户端实际是怎么拉文件的（几次请求、有没有 HEAD），据此可以再收紧 `MAX_DOWNLOADS`。
-- 验证：切到 4G/5G 拨号，`sudo occtl show users` 里用户名就是刚才的设备名。
+- In Cisco Secure Client settings, set **External Control** to *Prompt* or *Enable*, otherwise
+  the app ignores import commands from the browser.
+- iOS: issue → import → allow Safari to open the app → paste the password. Do not download the
+  `.p12` in Safari on iOS: it becomes a system profile that Cisco Secure Client cannot use.
+- Android: same; if the browser blocks `anyconnect://`, use the fallback download link and
+  import the file from inside the app.
+- On the first real import, watch `journalctl -u cert-portal`: the `download ... method=... ua=...`
+  lines show how the client fetches the file, so you can tighten `MAX_DOWNLOADS`.
+- Then switch to mobile data and connect; `sudo occtl show users` should list the device name.
 
-## 5. 丢手机时的吊销（建议尽早补上）
+## 4. Certificate records and revocation
 
-签发日志里有序列号：
+OpenBao is the system of record. Every certificate it issues is stored under the PKI mount
+(as long as the role keeps `no_store=false`), and revocation and the CRL live there too. The
+portal keeps no state; its journald lines add the context OpenBao lacks (device name → serial,
+client IP and User-Agent).
 
 ```bash
-journalctl -u cert-portal | grep 'issued cn=iphone-1207'
-bao write pki_int/revoke serial_number=<上面的 serial>
+bao list pki_int/certs                            # all stored serials
+bao read pki_int/cert/<serial>                    # PEM + revocation_time
+journalctl -u cert-portal | grep 'issued cn=iphone-1207'   # find a device's serial
+bao write pki_int/revoke serial_number=<serial>
 ```
 
-吊销只有在 ocserv 读到新 CRL 后才生效：在 ocserv.conf 里配 `crl = /etc/ocserv/crl.pem`，
-再在 VPN 服务器上加一个定时任务，定期拉取 `<BAO_ADDR>/v1/pki_int/crl/pem`（该接口无需认证）
-写到这个文件并执行 `occtl reload`。定时间隔要明显短于 OpenBao CRL 的有效期（默认 72h），比如每小时一次。
+Revocation only takes effect once ocserv reads a fresh CRL: set `crl = /etc/ocserv/crl.pem`
+in `ocserv.conf`, and on the VPN host run an hourly job that fetches
+`<BAO_ADDR>/v1/pki_int/crl/pem` (no auth needed) into that file and runs `occtl reload`.
+Keep the interval well below the CRL expiry in OpenBao (72h by default).
 
-## 可调参数
+## Configuration
 
-见 `deploy/cert-portal.env.example`：证书有效期、导入链接有效期（默认 3 分钟）、每个链接最多下载次数（默认 3，HEAD 不计）、
-OpenBao 用自建 CA 时的根证书路径等。
+All settings come from `/etc/cert-portal.env`; see
+[`deploy/cert-portal.env.example`](deploy/cert-portal.env.example).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BAO_ADDR` | required | OpenBao URL |
+| `BAO_ROLE_ID` / `BAO_SECRET_ID` | required | AppRole credentials |
+| `PORTAL_BASE_URL` | required | Public URL of the portal |
+| `BAO_ISSUE_PATH` | `pki_int/issue/ocserv-client` | PKI issue endpoint |
+| `BAO_CACERT` | system trust store | CA bundle for OpenBao's TLS cert |
+| `CERT_TTL` | `8760h` | Client certificate lifetime |
+| `LINK_TTL` | `3m` | Import link lifetime |
+| `MAX_DOWNLOADS` | `3` | Downloads per link (HEAD not counted) |
+| `LISTEN` | `127.0.0.1:8080` | Listen address (Caddy only) |
+
+## Development
+
+Requires Go (see `go.mod`), curl and openssl.
+
+```bash
+make test              # end-to-end against a fake OpenBao, checks the p12 with openssl
+make                   # ./cert-portal for linux/amd64; make GOARCH=arm64 for ARM
+make dist              # dist/: both binaries, deploy files, install.sh, SHA256SUMS
+```
+
+## Releasing
+
+CI (`.github/workflows/ci.yml`) runs vet, the end-to-end test and a cross-compile on every
+push and pull request. Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds
+both architectures and publishes a GitHub release with the assets `install.sh` expects:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+## Layout
+
+```
+main.go                         the portal (only dependency: software.sslmate.com/src/go-pkcs12)
+install.sh                      curl | bash installer / upgrader / uninstaller
+Makefile                        build, dist, test
+deploy/cert-portal.service      systemd unit (DynamicUser + sandboxing)
+deploy/cert-portal.env.example  env template → /etc/cert-portal.env
+deploy/Caddyfile.snippet        Caddy reverse-proxy snippet
+test/fakebao/                   fake OpenBao for tests
+test/e2e.sh                     end-to-end test
+.github/workflows/              CI and release
+docs/README.zh-CN.md            Chinese README
+```

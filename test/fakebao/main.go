@@ -1,6 +1,7 @@
-// 测试用的假 OpenBao：只实现 AppRole 登录和 pki_int/issue/ocserv-client，
-// 启动时临时生成根 CA + 中间 CA。role_id=rid、secret_id=sid；CN 以 deny 开头时模拟拒签。
-// 监听地址用 FAKEBAO_LISTEN 指定（默认 127.0.0.1:18200）。
+// fakebao is a minimal OpenBao stand-in for tests. It implements only AppRole login and
+// pki_int/issue/ocserv-client, with a throwaway root + intermediate CA generated at startup.
+// Credentials: role_id=rid, secret_id=sid. A CN starting with "deny" is rejected.
+// Listen address comes from FAKEBAO_LISTEN (default 127.0.0.1:18200).
 package main
 
 import (
