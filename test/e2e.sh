@@ -68,6 +68,11 @@ check "p12 includes CA chain" "$(p12certs "$tmp/a.p12" "$pin" | grep -c 'BEGIN C
 check "p12 includes private key" "$(openssl pkcs12 -in "$tmp/a.p12" -passin "pass:$pin" -nocerts -nodes 2>/dev/null | grep -c 'PRIVATE KEY-----' || true)" 2
 check "wrong password rejected" "$(p12certs "$tmp/a.p12" 000000x | grep -c 'BEGIN CERTIFICATE' || true)" 0
 
+check "issue button locks after the first tap" "$(curl -s "$P/" | grep -c 'b.disabled = true')" 1
+code -m 0.3 -d 'cn=slow-abort' "$P/issue" >/dev/null || true
+sleep 1.5
+check "client abort still completes issue and logs serial" "$(grep -cE 'issued cn=slow-abort serial=[0-9a-f:]+ .*client_gone=true' "$tmp/portal.log")" 1
+
 loc2=$(curl -s -o /dev/null -w '%{redirect_url}' -d 'cn=android-yu' "$P/issue"); tok2=${loc2##*/r/}
 echo "      (waiting 6s for the link to expire)"; sleep 6
 check "download after expiry returns 404" "$(code "$P/dl/$tok2.p12")" 404

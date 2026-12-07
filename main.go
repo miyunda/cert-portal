@@ -350,6 +350,7 @@ input{width:100%;box-sizing:border-box;padding:13px;font-size:18px;color:var(--t
 input:focus{outline:2px solid var(--iris);outline-offset:1px;border-color:var(--iris)}
 .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:var(--pine);color:var(--base);border:0;padding:15px;border-radius:12px;font-size:18px;font-weight:600;margin-top:16px;cursor:pointer;-webkit-tap-highlight-color:transparent}
 .btn:active{background:var(--foam)}
+.btn:disabled{opacity:.7;cursor:progress}
 .sec{background:var(--overlay);color:var(--text);font-weight:500;font-size:16px}
 .sec:active{background:var(--hl-med)}
 .box{background:var(--surface);border:1px solid var(--hl-med);padding:16px;border-radius:12px;margin-top:4px}
@@ -383,17 +384,28 @@ details{margin-top:18px} summary{color:var(--pine);font-size:15px}
   </script>
 {{else}}
   <h2>VPN 客户端证书</h2>
-  <form method="post" action="/issue">
+  <form id="f" method="post" action="/issue">
     <label for="cn">设备名（会成为 VPN 用户名）</label>
     <input id="cn" name="cn" value="{{.DefaultCN}}" required
            pattern="[A-Za-z0-9][A-Za-z0-9._\-]{1,39}" autocapitalize="off" autocorrect="off" spellcheck="false">
-    <button class="btn" type="submit">签发证书</button>
+    <button class="btn" id="submit" type="submit">签发证书</button>
   </form>
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
   <script>
   // iPadOS Safari pretends to be a Mac; use touch support to fix the prefilled name.
   var i = document.getElementById('cn');
   if (/^mac-/.test(i.value) && navigator.maxTouchPoints > 1) i.value = i.value.replace(/^mac-/, 'ipad-');
+
+  // A second tap would abort the in-flight request and issue another certificate.
+  var f = document.getElementById('f'), b = document.getElementById('submit'), busy = false;
+  f.addEventListener('submit', function(e){
+    if (busy) { e.preventDefault(); return; }
+    busy = true; b.disabled = true; b.textContent = '签发中…';
+  });
+  // Re-arm the button when the page is restored from the back/forward cache.
+  window.addEventListener('pageshow', function(e){
+    if (e.persisted) { busy = false; b.disabled = false; b.textContent = '签发证书'; }
+  });
   </script>
 {{end}}
 </body></html>`))
@@ -465,7 +477,9 @@ func main() {
 			render(w, http.StatusBadRequest, pageData{DefaultCN: cn, Error: "设备名只能用 2–40 位字母、数字、点、横线、下划线，且以字母或数字开头"})
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		// Detached from the browser request: once the issue call reaches OpenBao the cert exists
+		// there, so finish the call and log its serial even if the client has gone away.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
 		defer cancel()
 		p, err := b.issue(ctx, cn, randPIN())
 		if err != nil {
@@ -477,7 +491,8 @@ func main() {
 		p.left = cfg.MaxDownloads
 		tok := randToken()
 		st.put(tok, p)
-		log.Printf("issued cn=%s serial=%s not_after=%s from=%s", cn, p.serial, p.notAfter.Format(time.RFC3339), clientIP(r))
+		log.Printf("issued cn=%s serial=%s not_after=%s from=%s client_gone=%t",
+			cn, p.serial, p.notAfter.Format(time.RFC3339), clientIP(r), r.Context().Err() != nil)
 		// POST -> 303 -> GET, so refreshing the result page never re-issues.
 		http.Redirect(w, r, "/r/"+tok, http.StatusSeeOther)
 	})

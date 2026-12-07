@@ -1,6 +1,7 @@
 // fakebao is a minimal OpenBao stand-in for tests. It implements only AppRole login and
 // pki_int/issue/ocserv-client, with a throwaway root + intermediate CA generated at startup.
-// Credentials: role_id=rid, secret_id=sid. A CN starting with "deny" is rejected.
+// Credentials: role_id=rid, secret_id=sid. A CN starting with "deny" is rejected; one
+// starting with "slow" takes 1s, to test clients that disconnect mid-issue.
 // Listen address comes from FAKEBAO_LISTEN (default 127.0.0.1:18200).
 package main
 
@@ -73,6 +74,9 @@ func main() {
 			w.WriteHeader(400)
 			json.NewEncoder(w).Encode(map[string]any{"errors": []string{fmt.Sprintf("common name %s not allowed by this role", cn)}})
 			return
+		}
+		if strings.HasPrefix(cn, "slow") {
+			time.Sleep(time.Second)
 		}
 		ttl, err := time.ParseDuration(in["ttl"])
 		if err != nil {
