@@ -338,14 +338,14 @@ var page = template.Must(template.New("p").Parse(`<!doctype html>
 <title>VPN 证书</title>
 <meta name="theme-color" content="#faf4ed">
 <style>
-/* Rosé Pine Dawn */
+/* Rosé Pine Dawn. Small text uses --text: --subtle and --love fall below WCAG 4.5:1 here. */
 :root{--base:#faf4ed;--surface:#fffaf3;--overlay:#f2e9e1;--muted:#9893a5;--subtle:#797593;--text:#575279;
 --love:#b4637a;--gold:#ea9d34;--rose:#d7827e;--pine:#286983;--foam:#56949f;--iris:#907aa9;
 --hl-low:#f4ede8;--hl-med:#dfdad9;--hl-high:#cecacd;color-scheme:light}
 html{background:var(--base)}
 body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:460px;margin:28px auto;padding:0 18px;background:var(--base);color:var(--text)}
 h2{margin:0 0 18px}
-label{font-size:14px;color:var(--subtle)}
+label{font-size:14px;color:var(--text)}
 input{width:100%;box-sizing:border-box;padding:13px;font-size:18px;color:var(--text);background:var(--surface);border:1px solid var(--hl-high);border-radius:10px;margin-top:6px}
 input:focus{outline:2px solid var(--iris);outline-offset:1px;border-color:var(--iris)}
 .btn{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;background:var(--pine);color:var(--base);border:0;padding:15px;border-radius:12px;font-size:18px;font-weight:600;margin-top:16px;cursor:pointer;-webkit-tap-highlight-color:transparent}
@@ -354,8 +354,8 @@ input:focus{outline:2px solid var(--iris);outline-offset:1px;border-color:var(--
 .sec:active{background:var(--hl-med)}
 .box{background:var(--surface);border:1px solid var(--hl-med);padding:16px;border-radius:12px;margin-top:4px}
 .pin{font:700 40px/1.1 ui-monospace,Menlo,monospace;letter-spacing:6px;margin:6px 0 2px;color:var(--iris)}
-.muted{color:var(--subtle);font-size:14px;line-height:1.5}
-.err{background:var(--hl-low);border:1px solid var(--love);color:var(--love);padding:12px;border-radius:10px;margin-top:14px;word-break:break-all}
+.muted{color:var(--text);font-size:14px;line-height:1.5}
+.err{background:var(--hl-low);border:1px solid var(--hl-med);border-left:4px solid var(--love);color:var(--text);padding:12px;border-radius:10px;margin-top:14px;word-break:break-all}
 details{margin-top:18px} summary{color:var(--pine);font-size:15px}
 </style></head><body>
 {{if .Result}}

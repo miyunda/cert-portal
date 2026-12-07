@@ -80,9 +80,13 @@ main() {
   say "verifying checksums"
   (
     cd "$tmp"
-    grep -E "  ($asset|cert-portal\.service|cert-portal\.env\.example)\$" SHA256SUMS > want.sum
-    [ "$(wc -l < want.sum)" -eq 3 ] || { echo "SHA256SUMS is missing entries" >&2; exit 1; }
-    sha256sum -c --quiet want.sum
+    for f in "$asset" cert-portal.service cert-portal.env.example; do
+      # Exactly one entry per file, so a duplicated line can't stand in for a missing one.
+      awk -v f="$f" '$2 == f || $2 == "*" f' SHA256SUMS > "$f.sum"
+      n=$(wc -l < "$f.sum")
+      [ "$n" -eq 1 ] || { echo "SHA256SUMS has $n entries for $f, expected 1" >&2; exit 1; }
+      sha256sum -c --quiet "$f.sum" || exit 1
+    done
   ) || die "checksum verification failed, aborting"
 
   local was_active=0
@@ -102,8 +106,11 @@ main() {
   systemctl daemon-reload
   systemctl enable "$SVC" >/dev/null 2>&1
 
-  if grep -qE '^(BAO_ADDR|BAO_ROLE_ID|BAO_SECRET_ID)=<' "$ENVF"; then
-    warn "$ENVF still has placeholders; edit it, then run: systemctl restart $SVC"
+  local bad
+  bad=$(config_problems "$ENVF")
+  if [ -n "$bad" ]; then
+    warn "$ENVF is incomplete:$bad"
+    warn "edit it, then run: systemctl restart $SVC"
     return
   fi
 
@@ -144,6 +151,19 @@ write_env() {
   fi
   chown root:root "$ENVF"
   chmod 600 "$ENVF"
+}
+
+# config_problems FILE: list required keys that are missing, empty or still hold a <placeholder>.
+config_problems() {
+  local k v out=""
+  for k in BAO_ADDR BAO_ROLE_ID BAO_SECRET_ID PORTAL_BASE_URL; do
+    v=$(sed -n "s/^$k=//p" "$1" | tail -n 1)
+    case "$v" in
+      "") out="$out $k(missing)" ;;
+      *"<"*) out="$out $k(placeholder)" ;;
+    esac
+  done
+  printf '%s' "$out"
 }
 
 # ask LABEL DEFAULT [secret]: read a non-empty value from the terminal.
