@@ -100,10 +100,32 @@ OpenBao is the system of record. Every certificate it issues is stored under the
 portal keeps no state; its journald lines add the context OpenBao lacks (device name → serial,
 client IP and User-Agent).
 
+### Device names
+
+The device name becomes the certificate CN and the ocserv username, so make it say which
+device it is: `<who>-<device>`, e.g. `mi-iphone`, `mi-ipad`, `ma-iphone`. The browser can't
+tell the portal the device's own name or exact model, so the default (`iphone-1209`) is the
+same for every iPhone issued that day. Type a real name the first time; a cookie in that
+browser prefills it next time, so yearly renewals keep the same name and the old cert simply
+expires.
+
+### Log lines
+
+| Line | Meaning |
+| --- | --- |
+| `issued cn=... serial=... client_gone=false` | Issued and shown to the device |
+| `issued ... client_gone=true` | Issued, but the browser left before seeing the result; revoke it unless the same device picked it up afterwards (`issue REUSED`) |
+| `issue REUSED cn=...` | Same device (name + IP) tapped again or retried while a link was pending or in flight; no new cert |
+| `issue SKIPPED cn=...` | Browser left before the issue call; nothing issued |
+| `issue FAILED ... err=serial ...` | OpenBao issued but the portal failed afterwards; revoke that serial |
+
+If an issue call times out or its response is lost, the portal can't know whether OpenBao
+issued, so no serial is logged. Reconcile with `bao list pki_int/certs`.
+
 ```bash
 bao list pki_int/certs                            # all stored serials
 bao read pki_int/cert/<serial>                    # PEM + revocation_time
-journalctl -u cert-portal | grep 'issued cn=iphone-1207'   # find a device's serial
+journalctl -u cert-portal | grep 'issued cn=mi-iphone'     # find a device's serials
 bao write pki_int/revoke serial_number=<serial>
 ```
 

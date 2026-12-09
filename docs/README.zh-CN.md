@@ -92,10 +92,30 @@ sudo systemctl reload caddy
 吊销和 CRL 也在 OpenBao。门户本身不存任何状态，journald 日志补充 OpenBao 没有的信息
 （设备名对应的序列号、客户端 IP 和 UA）。
 
+### 设备名
+
+设备名会成为证书的 CN 和 ocserv 用户名，所以要能看出是哪台设备：用「谁-设备」，比如 `mi-iphone`、
+`mi-ipad`、`ma-iphone`。浏览器拿不到设备自己的名字或具体型号，默认名（`iphone-1209`）对同一天签发的
+所有 iPhone 都一样。第一次签发时输入一个真名字；这台设备的浏览器会用 cookie 记住它，下次自动填上，
+每年续签都沿用同一个名字，旧证书到期自然失效。
+
+### 日志含义
+
+| 日志 | 含义 |
+| --- | --- |
+| `issued cn=... serial=... client_gone=false` | 已签发，设备看到了结果页 |
+| `issued ... client_gone=true` | 已签发，但浏览器在看到结果前离开了；除非同一设备随后领走了它（`issue REUSED`），否则建议吊销 |
+| `issue REUSED cn=...` | 同一设备（设备名 + IP）在链接待领取或签发中时又点了一次或重试；没有签新证书 |
+| `issue SKIPPED cn=...` | 浏览器在发起签发前离开；没有签发 |
+| `issue FAILED ... err=serial ...` | OpenBao 已签发但门户后续处理失败；吊销这个序列号 |
+
+如果签发请求超时或响应丢失，门户无法知道 OpenBao 是否已签发，日志里也就没有序列号，
+这时用 `bao list pki_int/certs` 对账。
+
 ```bash
 bao list pki_int/certs                            # 所有已存证书的序列号
 bao read pki_int/cert/<serial>                    # 证书 PEM 和 revocation_time
-journalctl -u cert-portal | grep 'issued cn=iphone-1207'   # 查某台设备的序列号
+journalctl -u cert-portal | grep 'issued cn=mi-iphone'     # 查某台设备的序列号
 bao write pki_int/revoke serial_number=<serial>
 ```
 
