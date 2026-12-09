@@ -2,7 +2,8 @@
 // pki_int/issue/ocserv-client, with a throwaway root + intermediate CA generated at startup.
 // Credentials: role_id=rid, secret_id=sid. A CN starting with "deny" is rejected; one
 // starting with "slow" takes 1s, to test clients that disconnect mid-issue.
-// Listen address comes from FAKEBAO_LISTEN (default 127.0.0.1:18200).
+// Listen address comes from FAKEBAO_LISTEN (default 127.0.0.1:18200); FAKEBAO_LOGIN_DELAY
+// (e.g. 1s) slows down AppRole login. Every issued cert is logged as "fakebao issued cn=<cn>".
 package main
 
 import (
@@ -49,8 +50,10 @@ func main() {
 	root, rootKey := mkCA("Test Root CA", nil, nil)
 	inter, interKey := mkCA("Test Intermediate CA", root, rootKey)
 	const token = "s.testtoken"
+	loginDelay, _ := time.ParseDuration(os.Getenv("FAKEBAO_LOGIN_DELAY"))
 
 	http.HandleFunc("/v1/auth/approle/login", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(loginDelay)
 		var in map[string]string
 		json.NewDecoder(r.Body).Decode(&in)
 		if in["role_id"] != "rid" || in["secret_id"] != "sid" {
@@ -92,6 +95,7 @@ func main() {
 		}
 		der, _ := x509.CreateCertificate(rand.Reader, t, inter, &k.PublicKey, interKey)
 		leaf, _ := x509.ParseCertificate(der)
+		log.Printf("fakebao issued cn=%s", cn)
 		var keyPEM string
 		if in["private_key_format"] == "pkcs8" {
 			b, _ := x509.MarshalPKCS8PrivateKey(k)

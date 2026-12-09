@@ -24,6 +24,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -90,6 +91,7 @@ func loadConfig() config {
 // ---------- in-memory store for one-time links ----------
 
 type pending struct {
+	key      string // dedupe key: device name + client IP
 	cn       string
 	serial   string
 	notAfter time.Time
@@ -100,8 +102,61 @@ type pending struct {
 }
 
 type store struct {
-	mu    sync.Mutex
-	items map[string]*pending
+	mu      sync.Mutex
+	items   map[string]*pending
+	flights map[string]*flight // issues in progress, by dedupe key
+}
+
+type flight struct {
+	done chan struct{}
+	tok  string
+	err  error
+}
+
+// liveLocked returns the token of an unexpired link for key that still has downloads left.
+func (s *store) liveLocked(key string) string {
+	now := time.Now()
+	for tok, p := range s.items {
+		if p.key == key && now.Before(p.expires) && p.left > 0 {
+			return tok
+		}
+	}
+	return ""
+}
+
+// issueOnce returns a link for key, reusing a pending or in-flight one so double taps and
+// retries after a dropped connection from the same device don't mint extra certificates.
+// issue must put its result in the store before returning. reused reports a reused link.
+func (s *store) issueOnce(ctx context.Context, key string, issue func() (string, error)) (tok string, reused bool, err error) {
+	for {
+		s.mu.Lock()
+		if tok := s.liveLocked(key); tok != "" {
+			s.mu.Unlock()
+			return tok, true, nil
+		}
+		f := s.flights[key]
+		if f == nil {
+			f = &flight{done: make(chan struct{})}
+			s.flights[key] = f
+			s.mu.Unlock()
+			f.tok, f.err = issue()
+			s.mu.Lock()
+			delete(s.flights, key)
+			s.mu.Unlock()
+			close(f.done)
+			return f.tok, false, f.err
+		}
+		s.mu.Unlock()
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return "", false, errClientGone
+		}
+		if errors.Is(f.err, errClientGone) {
+			continue // the first request's client left before issuing; take over
+		}
+		return f.tok, true, f.err
+	}
 }
 
 func (s *store) put(tok string, p *pending) {
@@ -199,11 +254,27 @@ func (b *bao) call(ctx context.Context, path, token string, body any) (*baoResp,
 	return &out, nil
 }
 
+// errClientGone means the browser left before the certificate was requested, so nothing was issued.
+var errClientGone = errors.New("client went away before the certificate was requested")
+
 // issue logs in with AppRole, issues a certificate and packs it into a p12, all in memory.
-func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) {
-	login, err := b.call(ctx, "auth/approle/login", "", map[string]string{
+//
+// Login has no side effects, so it follows reqCtx and stops when the client leaves. The issue
+// call is detached from reqCtx: once it is sent OpenBao may create the cert, so it runs to
+// completion and every later error carries the serial. If the response itself never arrives
+// (timeout, network), the portal cannot know whether OpenBao issued; reconcile with
+// `bao list pki_int/certs`.
+func (b *bao) issue(reqCtx context.Context, cn, password string) (*pending, error) {
+	deadline := time.Now().Add(45 * time.Second)
+
+	loginCtx, cancelLogin := context.WithDeadline(reqCtx, deadline)
+	defer cancelLogin()
+	login, err := b.call(loginCtx, "auth/approle/login", "", map[string]string{
 		"role_id": b.cfg.RoleID, "secret_id": b.cfg.SecretID,
 	})
+	if reqCtx.Err() != nil {
+		return nil, errClientGone
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +282,9 @@ func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) 
 		return nil, errors.New("AppRole login returned no token")
 	}
 
-	res, err := b.call(ctx, b.cfg.IssuePath, login.Auth.ClientToken, map[string]string{
+	issueCtx, cancelIssue := context.WithDeadline(context.WithoutCancel(reqCtx), deadline)
+	defer cancelIssue()
+	res, err := b.call(issueCtx, b.cfg.IssuePath, login.Auth.ClientToken, map[string]string{
 		"common_name":        cn,
 		"ttl":                b.cfg.CertTTL,
 		"private_key_format": "pkcs8",
@@ -219,14 +292,15 @@ func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) 
 	if err != nil {
 		return nil, err
 	}
+	serial := res.Data.SerialNumber
 
 	leaf, err := parseCert(res.Data.Certificate)
 	if err != nil {
-		return nil, fmt.Errorf("parse certificate: %w", err)
+		return nil, fmt.Errorf("serial %s: parse certificate: %w", serial, err)
 	}
 	key, err := parseKey(res.Data.PrivateKey)
 	if err != nil {
-		return nil, fmt.Errorf("parse private key: %w", err)
+		return nil, fmt.Errorf("serial %s: parse private key: %w", serial, err)
 	}
 	chainPEM := res.Data.CAChain
 	if len(chainPEM) == 0 && res.Data.IssuingCA != "" {
@@ -236,7 +310,7 @@ func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) 
 	for _, p := range chainPEM {
 		c, err := parseCert(p)
 		if err != nil {
-			return nil, fmt.Errorf("parse CA chain: %w", err)
+			return nil, fmt.Errorf("serial %s: parse CA chain: %w", serial, err)
 		}
 		if !c.Equal(leaf) {
 			chain = append(chain, c)
@@ -246,11 +320,11 @@ func (b *bao) issue(ctx context.Context, cn, password string) (*pending, error) 
 	// Legacy = 3DES + SHA-1 MAC, accepted by iOS, Android and older Cisco Secure Client builds.
 	p12, err := pkcs12.Legacy.Encode(key, leaf, chain, password)
 	if err != nil {
-		return nil, fmt.Errorf("encode p12: %w", err)
+		return nil, fmt.Errorf("serial %s: encode p12: %w", serial, err)
 	}
 	return &pending{
 		cn:       cn,
-		serial:   res.Data.SerialNumber,
+		serial:   serial,
 		notAfter: leaf.NotAfter,
 		password: password,
 		p12:      p12,
@@ -317,11 +391,28 @@ func deviceKind(ua string) string {
 	return "device"
 }
 
+// clientIP returns the client address without port (Caddy sets X-Forwarded-For).
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		return strings.TrimSpace(strings.Split(xff, ",")[0])
 	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
 	return r.RemoteAddr
+}
+
+// nameCookie remembers the device name a browser last used, so next year's renewal on the
+// same device is prefilled with the same name. It lives in the browser; the server stores
+// nothing. Set by the server (not JS) because Safari purges script-written storage of sites
+// not visited for a while.
+const nameCookie = "cert_portal_cn"
+
+func defaultCN(r *http.Request) string {
+	if c, err := r.Cookie(nameCookie); err == nil && cnRe.MatchString(c.Value) {
+		return c.Value
+	}
+	return deviceKind(r.UserAgent()) + "-" + time.Now().Format("0102")
 }
 
 func noStore(w http.ResponseWriter) {
@@ -357,6 +448,7 @@ input:focus{outline:2px solid var(--iris);outline-offset:1px;border-color:var(--
 .pin{font:700 40px/1.1 ui-monospace,Menlo,monospace;letter-spacing:6px;margin:6px 0 2px;color:var(--iris)}
 .muted{color:var(--text);font-size:14px;line-height:1.5}
 .err{background:var(--hl-low);border:1px solid var(--hl-med);border-left:4px solid var(--love);color:var(--text);padding:12px;border-radius:10px;margin-top:14px;word-break:break-all}
+.hint{margin-top:6px;font-size:13px} .nw{white-space:nowrap}
 details{margin-top:18px} summary{color:var(--pine);font-size:15px}
 </style></head><body>
 {{if .Result}}
@@ -386,8 +478,10 @@ details{margin-top:18px} summary{color:var(--pine);font-size:15px}
   <h2>VPN 客户端证书</h2>
   <form id="f" method="post" action="/issue">
     <label for="cn">设备名（会成为 VPN 用户名）</label>
-    <input id="cn" name="cn" value="{{.DefaultCN}}" required
-           pattern="[A-Za-z0-9][A-Za-z0-9._\-]{1,39}" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <input id="cn" name="cn" value="{{.DefaultCN}}" required aria-describedby="cn-hint"
+           pattern="[A-Za-z0-9][A-Za-z0-9._\-]{1,39}" title="字母、数字、. - _，2–40 位，如 mi-iphone"
+           autocapitalize="off" autocorrect="off" spellcheck="false">
+    <div class="muted hint" id="cn-hint">字母、数字、. - _，2–40 位。建议用「谁-设备」，如 <span class="nw">mi-iphone</span>、<span class="nw">ma-ipad</span>；这台设备下次会自动填上。</div>
     <button class="btn" id="submit" type="submit">签发证书</button>
   </form>
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
@@ -461,14 +555,13 @@ func main() {
 		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
 	b := &bao{cfg: cfg, http: &http.Client{Transport: tr, Timeout: 30 * time.Second}}
-	st := &store{items: map[string]*pending{}}
+	st := &store{items: map[string]*pending{}, flights: map[string]*flight{}}
 	go st.janitor()
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		def := deviceKind(r.UserAgent()) + "-" + time.Now().Format("0102")
-		render(w, http.StatusOK, pageData{DefaultCN: def})
+		render(w, http.StatusOK, pageData{DefaultCN: defaultCN(r)})
 	})
 
 	mux.HandleFunc("POST /issue", func(w http.ResponseWriter, r *http.Request) {
@@ -477,22 +570,38 @@ func main() {
 			render(w, http.StatusBadRequest, pageData{DefaultCN: cn, Error: "设备名只能用 2–40 位字母、数字、点、横线、下划线，且以字母或数字开头"})
 			return
 		}
-		// Detached from the browser request: once the issue call reaches OpenBao the cert exists
-		// there, so finish the call and log its serial even if the client has gone away.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
-		defer cancel()
-		p, err := b.issue(ctx, cn, randPIN())
-		if err != nil {
-			log.Printf("issue FAILED cn=%s from=%s err=%v", cn, clientIP(r), err)
+		ip := clientIP(r)
+		// Keyed by name + IP, not name alone: two devices that pick the same name still get
+		// separate certificates, while one device tapping twice or retrying gets one.
+		tok, reused, err := st.issueOnce(r.Context(), cn+"|"+ip, func() (string, error) {
+			p, err := b.issue(r.Context(), cn, randPIN())
+			if err != nil {
+				return "", err
+			}
+			p.key = cn + "|" + ip
+			p.expires = time.Now().Add(cfg.LinkTTL)
+			p.left = cfg.MaxDownloads
+			tok := randToken()
+			st.put(tok, p)
+			log.Printf("issued cn=%s serial=%s not_after=%s from=%s client_gone=%t",
+				cn, p.serial, p.notAfter.Format(time.RFC3339), ip, r.Context().Err() != nil)
+			return tok, nil
+		})
+		switch {
+		case errors.Is(err, errClientGone):
+			log.Printf("issue SKIPPED cn=%s from=%s: client left before the certificate was requested", cn, ip)
+			return
+		case err != nil:
+			log.Printf("issue FAILED cn=%s from=%s err=%v", cn, ip, err)
 			render(w, http.StatusBadGateway, pageData{DefaultCN: cn, Error: "签发失败：" + err.Error()})
 			return
+		case reused:
+			log.Printf("issue REUSED cn=%s from=%s: same device, returning its pending link", cn, ip)
 		}
-		p.expires = time.Now().Add(cfg.LinkTTL)
-		p.left = cfg.MaxDownloads
-		tok := randToken()
-		st.put(tok, p)
-		log.Printf("issued cn=%s serial=%s not_after=%s from=%s client_gone=%t",
-			cn, p.serial, p.notAfter.Format(time.RFC3339), clientIP(r), r.Context().Err() != nil)
+		http.SetCookie(w, &http.Cookie{
+			Name: nameCookie, Value: cn, Path: "/", MaxAge: 400 * 24 * 3600,
+			HttpOnly: true, Secure: strings.HasPrefix(cfg.BaseURL, "https://"), SameSite: http.SameSiteLaxMode,
+		})
 		// POST -> 303 -> GET, so refreshing the result page never re-issues.
 		http.Redirect(w, r, "/r/"+tok, http.StatusSeeOther)
 	})
@@ -501,7 +610,7 @@ func main() {
 		tok := r.PathValue("tok")
 		p, _ := st.get(tok)
 		if p == nil {
-			render(w, http.StatusGone, pageData{DefaultCN: deviceKind(r.UserAgent()) + "-" + time.Now().Format("0102"), Error: "链接已过期或已用完，请重新签发。"})
+			render(w, http.StatusGone, pageData{DefaultCN: defaultCN(r), Error: "链接已过期或已用完，请重新签发。"})
 			return
 		}
 		dl := cfg.BaseURL + "/dl/" + tok + ".p12"
